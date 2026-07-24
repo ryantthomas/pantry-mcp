@@ -18,7 +18,7 @@ account, no API key.
 ## Quickstart
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/pantry-mcp
+git clone https://github.com/ryantthomas/pantry-mcp
 cd pantry-mcp
 pip install -e .
 ```

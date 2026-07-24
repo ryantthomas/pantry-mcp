@@ -18,7 +18,7 @@ import httpx
 
 from .parsing import normalize_whitespace, parse_iso_duration_minutes, strip_html
 
-USER_AGENT = "pantry-mcp/0.1 (+https://github.com/pantry-mcp/pantry-mcp)"
+USER_AGENT = "pantry-mcp/0.1 (+https://github.com/ryantthomas/pantry-mcp)"
 
 
 class _LdJsonCollector(HTMLParser):
