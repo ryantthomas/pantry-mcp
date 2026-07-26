@@ -53,9 +53,19 @@ def render(recipe: dict) -> str:
     if meta:
         lines += ["", " · ".join(meta)]
 
-    lines += ["", "## Ingredients", ""]
+    lines += ["", "## Ingredients"]
+    # Components ("For the sauce") get their own subheadings; a recipe with no
+    # groups just gets one flat list.
+    current_group = ...
     for ingredient in recipe.get("ingredients", []):
-        lines.append(f"- {ingredient['raw_text']}")
+        group = ingredient.get("ingredient_group")
+        if group != current_group:
+            current_group = group
+            lines += ["", f"### {group}", ""] if group else [""]
+        # Prefer what the source actually wrote. `display` is reassembled from
+        # the parsed parts and is the right thing for scaled output in a
+        # conversation, but a file on disk should stay faithful to the recipe.
+        lines.append(f"- {ingredient.get('raw_text') or ingredient['display']}")
 
     lines += ["", "## Instructions", ""]
     for number, step in enumerate(recipe.get("instructions", []), start=1):

@@ -41,6 +41,9 @@ Working rules:
 - Close the loop. Any time the user mentions having cooked something, call
   rate_recipe. Ratings drive search ranking, so this is what makes the pantry
   improve rather than just accumulate.
+- Scaling is a view, not an edit. scale_recipe returns a projection and leaves
+  the saved recipe alone, so never save its output back. When the user changes
+  an actual ingredient, that's a different dish — use save_variant.
 """
 
 mcp = FastMCP("pantry", instructions=INSTRUCTIONS)
@@ -118,16 +121,90 @@ def find_recipes_i_can_make(missing_at_most: int = 0, limit: int = 20) -> list[d
 
 
 @mcp.tool()
-def get_recipe(recipe_id: str) -> dict:
+def get_recipe(recipe_id: str, servings: int | None = None) -> dict:
     """Fetch one saved recipe in full: ingredients, steps, notes, rating, links.
+
+    Each ingredient comes back structured (quantity, unit, name, prep, note)
+    plus a ready-to-print `display` line, so you never have to reassemble it.
 
     Args:
         recipe_id: The id returned by search_recipes or save_recipe.
+        servings: Re-scale the amounts for this many people. This is a view of
+            the recipe — the saved copy is unchanged — so don't save the result
+            back unless the user actually changed an ingredient.
     """
-    recipe = db.get_recipe(recipe_id)
+    recipe = db.get_recipe(recipe_id, servings)
     if recipe is None:
         return {"error": f"No recipe with id {recipe_id!r}. Try search_recipes first."}
     return recipe
+
+
+@mcp.tool()
+def scale_recipe(recipe_id: str, servings: int) -> dict:
+    """Re-scale a saved recipe for a different number of people.
+
+    Amounts that are directions rather than quantities ("salt to taste") are
+    left alone, and cook times aren't scaled, since neither is linear in batch
+    size. The result is a projection: the stored recipe never changes, so this
+    is safe to call repeatedly and is always reversible.
+
+    Args:
+        recipe_id: The recipe to re-scale.
+        servings: How many people to cook for.
+    """
+    recipe = db.get_recipe(recipe_id, servings)
+    if recipe is None:
+        return {"error": f"No recipe with id {recipe_id!r}."}
+    return recipe
+
+
+@mcp.tool()
+def shopping_list(recipe_ids: list[str], servings: int | None = None) -> dict:
+    """What to buy to cook all of these, merged and with the kitchen subtracted.
+
+    Amounts are combined across recipes even when they were written in
+    different units, and anything already in stock is deducted. Staples are
+    left off. Use this for meal planning rather than calling get_recipe
+    repeatedly and adding things up by hand.
+
+    Args:
+        recipe_ids: The recipes being planned.
+        servings: Scale every recipe to this many people first.
+    """
+    items = db.shopping_list(recipe_ids, servings)
+    return {"items": items, "count": len(items)}
+
+
+@mcp.tool()
+def save_variant(
+    recipe_id: str,
+    ingredients: list[str] | None = None,
+    instructions: list[str] | None = None,
+    title: str | None = None,
+    note: str | None = None,
+) -> dict:
+    """Save a modified version of a recipe as its own entry, linked to the original.
+
+    Use this when the user changes what goes *into* a dish — swapping cream for
+    coconut milk, dropping the chilli. That makes a different recipe, so it gets
+    its own row linked VARIANT_OF rather than overwriting the one they started
+    from. For "same dish, more people" use scale_recipe instead.
+
+    Args:
+        recipe_id: The recipe being varied.
+        ingredients: The full new ingredient list. Omit to keep the original's.
+        instructions: The full new steps. Omit to keep the original's.
+        title: Name for the variant. Defaults to "<original> (variant)".
+        note: What changed and why — worth filling in, it's the only record.
+    """
+    try:
+        result = db.save_variant(
+            recipe_id, ingredients=ingredients, instructions=instructions,
+            title=title, note=note,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+    return {**result, **_finalize(result["id"])}
 
 
 # --- the proposal loop ------------------------------------------------------
