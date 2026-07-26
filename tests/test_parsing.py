@@ -79,6 +79,19 @@ class TestCanonicalName:
     def test_strips_leading_prep_word(self):
         assert canonical_ingredient_name("fresh basil") == "basil"
 
+    def test_strips_trailing_serving_direction(self):
+        assert canonical_ingredient_name("salt to taste") == "salt"
+        assert canonical_ingredient_name("cilantro for garnish") == "cilantro"
+
+    def test_unwraps_informal_containers(self):
+        assert canonical_ingredient_name("half a bag of chickpeas") == "chickpeas"
+        assert canonical_ingredient_name("a can of tomatoes") == "tomatoes"
+        assert canonical_ingredient_name("some carrots") == "carrots"
+
+    def test_does_not_unwrap_real_compound_names(self):
+        # 'leg' isn't a container, so this must survive intact.
+        assert canonical_ingredient_name("leg of lamb") == "leg of lamb"
+
 
 class TestIsoDuration:
     def test_hours_and_minutes(self):

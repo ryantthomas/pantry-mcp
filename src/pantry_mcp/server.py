@@ -1,5 +1,13 @@
 """MCP server exposing the pantry.
 
+MCP advertises a flat list of tools — there is no nesting in the protocol — so
+the guided workflow is expressed in four layers instead:
+
+    instructions=   standing context, injected into the client every session
+    @mcp.prompt()   user-invocable entry points into a flow
+    skills/         the branching decision tree with confirmation gates
+    @mcp.tool()     flat, single-purpose atoms (below)
+
 Tool docstrings are the only documentation the model gets, so they describe
 when to reach for each tool, not just what it does.
 """
@@ -8,12 +16,51 @@ from __future__ import annotations
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel
 
 from . import db, markdown
 from .config import pantry_home
 from .importer import import_from_url
 
-mcp = FastMCP("pantry")
+INSTRUCTIONS = """\
+This server is a personal cooking data lake: saved recipes, what's currently in
+the kitchen, and a record of what was proposed, chosen and cooked.
+
+Working rules:
+- Search before inventing. Call search_recipes or find_recipes_i_can_make
+  before proposing anything new — a recipe the user already rated highly beats
+  a fresh suggestion.
+- Import, don't reconstruct. Given a recipe URL, call import_recipe_from_url
+  rather than writing the recipe from memory; it reads the site's own
+  structured data, so quantities are exact.
+- Web search is yours, not the server's. Use your own search tool to find
+  candidate URLs, then hand them to import_recipe_from_url.
+- Save as you go, not at the end. Call propose_candidates the moment you offer
+  options, before the user replies — that way nothing is lost if the
+  conversation stops. promote_candidate records which one they picked.
+- Close the loop. Any time the user mentions having cooked something, call
+  rate_recipe. Ratings drive search ranking, so this is what makes the pantry
+  improve rather than just accumulate.
+"""
+
+mcp = FastMCP("pantry", instructions=INSTRUCTIONS)
+
+
+class Candidate(BaseModel):
+    """One proposed recipe option."""
+
+    title: str
+    ingredients: list[str]
+    instructions: list[str]
+    description: str | None = None
+    servings: str | None = None
+    prep_minutes: int | None = None
+    cook_minutes: int | None = None
+    tags: list[str] = []
+    source_url: str | None = None
+
+
+# --- discovery --------------------------------------------------------------
 
 
 @mcp.tool()
@@ -52,6 +99,25 @@ def search_recipes(
 
 
 @mcp.tool()
+def find_recipes_i_can_make(missing_at_most: int = 0, limit: int = 20) -> list[dict]:
+    """Find saved recipes the user can cook with what's currently in stock.
+
+    Start here whenever the user asks what to make tonight, or wants to use up
+    what they have. Staples (salt, pepper, oil, water) are assumed on hand and
+    never count as missing.
+
+    Args:
+        missing_at_most: Allow this many missing ingredients. 0 means "cook it
+            right now with zero shopping"; 2 or 3 is useful for "what's a short
+            trip to the store away?".
+        limit: Maximum results.
+
+    Each result includes a `missing` list — the exact shopping delta.
+    """
+    return db.find_recipes_i_can_make(missing_at_most=missing_at_most, limit=limit)
+
+
+@mcp.tool()
 def get_recipe(recipe_id: str) -> dict:
     """Fetch one saved recipe in full: ingredients, steps, notes, rating, links.
 
@@ -62,6 +128,61 @@ def get_recipe(recipe_id: str) -> dict:
     if recipe is None:
         return {"error": f"No recipe with id {recipe_id!r}. Try search_recipes first."}
     return recipe
+
+
+# --- the proposal loop ------------------------------------------------------
+
+
+@mcp.tool()
+def propose_candidates(candidates: list[Candidate], context: str | None = None) -> dict:
+    """Record the options you're about to offer the user, before they reply.
+
+    Call this as soon as you have your shortlist — do not wait for the user to
+    choose. Candidates are stored but excluded from normal search, so this is
+    cheap and safe, and it means an abandoned conversation still leaves a
+    record of what was considered.
+
+    Then present the options conversationally and call promote_candidate with
+    whichever one they pick.
+
+    Args:
+        candidates: The options, usually three.
+        context: What the user asked for, e.g. "wants something Thai, 30 min,
+            has chicken to use up". Stored as the reason on each proposal.
+    """
+    if not candidates:
+        return {"error": "propose_candidates needs at least one candidate"}
+    try:
+        return db.propose_candidates(
+            [
+                # The MCP layer coerces to Candidate; direct Python callers
+                # (tests, scripts) may pass plain dicts.
+                candidate if isinstance(candidate, dict) else candidate.model_dump()
+                for candidate in candidates
+            ],
+            context,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def promote_candidate(recipe_id: str, reason: str | None = None) -> dict:
+    """Record which proposed option the user chose, and save it for real.
+
+    Promotes the pick to a saved recipe and marks the rest of its batch
+    rejected. Those rejections are real preference signal — they're the part
+    that can't be reconstructed later.
+
+    Args:
+        recipe_id: The candidate the user picked.
+        reason: Why, in their words, e.g. "wanted something lighter".
+    """
+    if db.get_recipe(recipe_id) is None:
+        return {"error": f"No recipe with id {recipe_id!r}."}
+    result = db.promote_candidate(recipe_id, reason)
+    result.update(_finalize(recipe_id))
+    return result
 
 
 @mcp.tool()
@@ -77,7 +198,7 @@ def save_recipe(
     source_url: str | None = None,
     notes: str | None = None,
 ) -> dict:
-    """Save a recipe to the pantry. Use this when the user says they like one.
+    """Save a recipe directly, when there was no proposal step to promote.
 
     Write ingredients as natural single lines ("2 cups all-purpose flour,
     sifted") — quantity, unit and ingredient name are parsed out automatically
@@ -118,6 +239,7 @@ def save_recipe(
     except ValueError as exc:
         return {"error": str(exc)}
 
+    db.journal(recipe_id, "accepted", "saved directly")
     return _finalize(recipe_id)
 
 
@@ -128,6 +250,8 @@ def import_recipe_from_url(url: str, save: bool = True, tags: list[str] | None =
     Works on any site that publishes JSON-LD structured data, which is most of
     them. Prefer this over reading the page yourself: it gets exact quantities
     and step text rather than a summary, and it skips the blog preamble.
+
+    Use your own web search to find candidate URLs, then import them here.
 
     Args:
         url: The recipe page URL.
@@ -158,6 +282,7 @@ def import_recipe_from_url(url: str, save: bool = True, tags: list[str] | None =
         return {"saved": False, "recipe": recipe}
 
     recipe_id = db.save_recipe(**recipe)
+    db.journal(recipe_id, "accepted", f"imported from {url}")
     return _finalize(recipe_id)
 
 
@@ -167,7 +292,7 @@ def rate_recipe(recipe_id: str, rating: int, note: str | None = None) -> dict:
 
     This is what makes the pantry get better over time — rated recipes are
     ranked first in search results. Call it whenever the user reports back on
-    something they made.
+    something they made, even in passing.
 
     Args:
         recipe_id: The recipe they cooked.
@@ -181,6 +306,48 @@ def rate_recipe(recipe_id: str, rating: int, note: str | None = None) -> dict:
     if not updated:
         return {"error": f"No recipe with id {recipe_id!r}."}
     return _finalize(recipe_id)
+
+
+# --- inventory --------------------------------------------------------------
+
+
+@mcp.tool()
+def stock_pantry(items: list[str], staple: bool = False) -> dict:
+    """Record what the user currently has in their kitchen.
+
+    Accepts natural lines — "half a bag of red lentils", "2 cans chickpeas" —
+    and canonicalizes them onto the same ingredient nodes recipes use, which is
+    what lets find_recipes_i_can_make work.
+
+    Call this whenever the user mentions what they have, shopped for, or ran
+    out of. It doesn't need to be a formal inventory session.
+
+    Args:
+        items: One line per ingredient.
+        staple: Mark these as always-on-hand, so they never show as missing.
+    """
+    stocked = db.stock_pantry(items, staple=staple)
+    return {"stocked": stocked, "count": len(stocked)}
+
+
+@mcp.tool()
+def list_inventory() -> list[dict]:
+    """List what's currently in stock. Check this before suggesting a shop."""
+    return db.list_inventory()
+
+
+@mcp.tool()
+def use_up(names: list[str]) -> dict:
+    """Remove ingredients from inventory once they're used or gone.
+
+    Args:
+        names: Ingredient names, e.g. ["chickpeas", "cilantro"].
+    """
+    removed = db.use_up(names)
+    return {"removed": removed, "count": len(removed)}
+
+
+# --- meta -------------------------------------------------------------------
 
 
 @mcp.tool()
@@ -203,30 +370,74 @@ def link_recipes(from_recipe_id: str, to_recipe_id: str, relation: str) -> dict:
 
 
 @mcp.tool()
-def pantry_stats() -> dict:
-    """Summarize the pantry: how many recipes, ingredients and tags it holds.
+def decision_history(limit: int = 50) -> list[dict]:
+    """Review what's been proposed, accepted, rejected and cooked over time.
 
-    Useful for orienting at the start of a cooking conversation, or for
-    answering "what do I cook the most?".
+    Useful for spotting patterns the user hasn't stated: what they keep turning
+    down, what they cook on repeat.
+    """
+    return db.decision_history(limit)
+
+
+@mcp.tool()
+def pantry_stats() -> dict:
+    """Summarize the pantry: recipes, ingredients, what's in stock.
+
+    Useful for orienting at the start of a cooking conversation — an empty
+    pantry and one with hundreds of recipes call for different conversations.
     """
     stats = db.pantry_stats()
     stats["pantry_home"] = str(pantry_home())
     return stats
 
 
+# --- workflow entry point ---------------------------------------------------
+
+
+@mcp.prompt()
+def discover_meal(craving: str = "") -> str:
+    """Walk through finding something to cook, end to end."""
+    opening = f"The user is craving: {craving}." if craving else "Ask what they're craving."
+    return f"""\
+Help me figure out what to cook, using the pantry server. {opening}
+
+Follow this order:
+
+1. Call pantry_stats and list_inventory to see what's here.
+2. Ask at most two questions: how much time, and anything that needs using up
+   or avoiding. Don't interrogate — if I've said enough, assume and say so.
+3. Look for matches in this order:
+   a. find_recipes_i_can_make(missing_at_most=0) — cook now, no shopping
+   b. find_recipes_i_can_make(missing_at_most=3) — a short shop away
+   c. search_recipes — anything saved that fits
+   d. only if none of those fit: web search, then import_recipe_from_url
+4. Call propose_candidates with exactly three options, then show them to me as
+   one line each. Don't write full recipes yet.
+5. When I pick one, call promote_candidate, then write out the full
+   ingredients and steps.
+6. When I report back on cooking it, call rate_recipe.
+
+Confirm with me at each step rather than running the whole thing at once.
+"""
+
+
 def _finalize(recipe_id: str) -> dict:
     """Regenerate the markdown file and return a compact confirmation."""
     recipe = db.get_recipe(recipe_id)
     assert recipe is not None
-    path = markdown.write(recipe)
-    db.set_markdown_path(recipe_id, str(path))
-    return {
+    result = {
         "id": recipe_id,
         "title": recipe["title"],
         "tags": recipe["tags"],
         "rating": recipe["rating"],
-        "markdown_path": str(path),
+        "status": recipe["status"],
     }
+    # Candidates stay out of the markdown folder until they're actually chosen.
+    if recipe["status"] == "saved":
+        path = markdown.write(recipe)
+        db.set_markdown_path(recipe_id, str(path))
+        result["markdown_path"] = str(path)
+    return result
 
 
 def main() -> None:

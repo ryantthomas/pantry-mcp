@@ -64,6 +64,15 @@ _PREP_WORDS = {
     "cooked", "uncooked", "raw", "toasted", "ground",
 }
 
+# Vague amounts and containers people use when describing what's in the kitchen.
+# "half a bag of chickpeas" has to reach the same node as "2 cans chickpeas".
+_VAGUE_QUANTIFIERS = {
+    "a", "an", "the", "some", "several", "few", "couple", "half", "quarter",
+    "leftover", "leftovers", "bag", "box", "bunch", "jar", "bottle", "can",
+    "cans", "package", "pack", "container", "tub", "carton", "block", "head",
+    "handful", "pinch", "piece", "sprig", "stalk", "clove", "slice",
+}
+
 _QTY_RE = re.compile(
     r"""^\s*
     (?P<qty>
@@ -150,9 +159,24 @@ def canonical_ingredient_name(text: str) -> str:
     name = name.split(",", 1)[0]                     # drop the prep clause
     name = normalize_whitespace(name).strip(" .-–—;:").lower()
     name = re.sub(r"^(?:of|or)\s+", "", name)
+    # Trailing serving directions aren't part of the ingredient's identity:
+    # 'salt to taste' has to land on the same node as 'salt'.
+    name = re.sub(
+        r"\s*\b(?:to taste|as needed|as desired|for serving|for garnish|"
+        r"plus more.*|or more.*|if needed)$",
+        "",
+        name,
+    ).strip()
+
+    # "half a bag of chickpeas" -> "chickpeas", but leave "leg of lamb" alone:
+    # only unwrap when everything before "of" is a container or vague amount.
+    if " of " in name:
+        head, tail = name.split(" of ", 1)
+        if head.split() and all(word in _VAGUE_QUANTIFIERS for word in head.split()):
+            name = tail.strip()
 
     words = name.split()
-    while words and words[0] in _PREP_WORDS:
+    while words and (words[0] in _PREP_WORDS or words[0] in _VAGUE_QUANTIFIERS):
         words.pop(0)
     while words and words[-1] in _PREP_WORDS:
         words.pop()

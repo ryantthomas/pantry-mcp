@@ -7,6 +7,10 @@ projecting this into Neo4j or a warehouse later is an export, not a rewrite:
     (Recipe)-[:HAS_INGREDIENT {quantity, unit}]->(Ingredient)
     (Recipe)-[:TAGGED {kind}]->(Tag)
     (Recipe)-[:VARIANT_OF|INSPIRED_BY|PAIRS_WITH]->(Recipe)
+    (Ingredient)<-[:IN_STOCK]-(Inventory)
+
+That shared Ingredient node is what makes "what can I cook right now?" a join
+instead of a guess: stocking 'chickpeas' once matches every recipe using them.
 """
 
 from __future__ import annotations
@@ -21,6 +25,13 @@ from typing import Any, Iterable
 from .config import db_path
 from .parsing import parse_ingredient, slugify
 
+# Assumed to be on hand in any kitchen, so they never count as "missing".
+# Users can mark more via stock_pantry(..., staple=True).
+DEFAULT_STAPLES = (
+    "salt", "kosher salt", "sea salt", "pepper", "black pepper", "water",
+    "oil", "olive oil", "neutral oil", "vegetable oil", "cooking oil",
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS recipes (
     id             TEXT PRIMARY KEY,
@@ -33,6 +44,7 @@ CREATE TABLE IF NOT EXISTS recipes (
     total_minutes  INTEGER,
     source_url     TEXT,
     source_type    TEXT NOT NULL DEFAULT 'manual',  -- manual | imported | generated
+    status         TEXT NOT NULL DEFAULT 'saved',   -- candidate | saved | archived
     notes          TEXT,
     rating         INTEGER,                -- 1-5, set once you've actually cooked it
     times_cooked   INTEGER NOT NULL DEFAULT 0,
@@ -42,8 +54,9 @@ CREATE TABLE IF NOT EXISTS recipes (
 );
 
 CREATE TABLE IF NOT EXISTS ingredients (
-    id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    name  TEXT NOT NULL UNIQUE COLLATE NOCASE
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    is_staple  INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS recipe_ingredients (
@@ -75,9 +88,30 @@ CREATE TABLE IF NOT EXISTS recipe_links (
     PRIMARY KEY (from_recipe_id, to_recipe_id, relation)
 );
 
+-- What's actually in the kitchen right now.
+CREATE TABLE IF NOT EXISTS inventory (
+    ingredient_id  INTEGER PRIMARY KEY REFERENCES ingredients(id),
+    quantity       REAL,
+    unit           TEXT,
+    note           TEXT,
+    updated_at     TEXT NOT NULL
+);
+
+-- Every proposal and verdict, so preference signal survives the conversation.
+CREATE TABLE IF NOT EXISTS decisions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    recipe_id   TEXT REFERENCES recipes(id) ON DELETE CASCADE,
+    batch       TEXT,
+    action      TEXT NOT NULL,      -- proposed | accepted | rejected | cooked
+    reason      TEXT,
+    created_at  TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_ri_ingredient ON recipe_ingredients(ingredient_id);
 CREATE INDEX IF NOT EXISTS idx_rt_tag        ON recipe_tags(tag_id);
 CREATE INDEX IF NOT EXISTS idx_recipes_total ON recipes(total_minutes);
+CREATE INDEX IF NOT EXISTS idx_recipes_status ON recipes(status);
+CREATE INDEX IF NOT EXISTS idx_decisions_batch ON decisions(batch);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS recipes_fts USING fts5(
     recipe_id UNINDEXED, title, description, instructions, ingredients_text
@@ -85,11 +119,27 @@ CREATE VIRTUAL TABLE IF NOT EXISTS recipes_fts USING fts5(
 """
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after a pantry was first created.
+
+    CREATE TABLE IF NOT EXISTS silently does nothing on an existing table, so
+    new columns need an explicit ALTER for anyone upgrading from 0.1.
+    """
+    for table, column, ddl in (
+        ("recipes", "status", "ALTER TABLE recipes ADD COLUMN status TEXT NOT NULL DEFAULT 'saved'"),
+        ("ingredients", "is_staple", "ALTER TABLE ingredients ADD COLUMN is_staple INTEGER NOT NULL DEFAULT 0"),
+    ):
+        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if columns and column not in columns:
+            conn.execute(ddl)
+
+
 def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(db_path())
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
 
 
@@ -99,6 +149,15 @@ def _now() -> str:
 
 def _new_id(title: str) -> str:
     return f"{slugify(title, 40)}-{uuid.uuid4().hex[:6]}"
+
+
+def _staple_sql(alias: str = "i") -> tuple[str, list[str]]:
+    """SQL fragment matching ingredients that don't count as missing."""
+    placeholders = ", ".join("?" * len(DEFAULT_STAPLES))
+    return (
+        f"({alias}.is_staple = 1 OR {alias}.name IN ({placeholders}))",
+        list(DEFAULT_STAPLES),
+    )
 
 
 def _upsert_lookup(conn: sqlite3.Connection, table: str, name: str, **extra: Any) -> int:
@@ -131,6 +190,7 @@ def save_recipe(
     tags: Iterable[str] | None = None,
     source_url: str | None = None,
     source_type: str = "manual",
+    status: str = "saved",
     notes: str | None = None,
     rating: int | None = None,
     recipe_id: str | None = None,
@@ -161,22 +221,23 @@ def save_recipe(
                 """
                 INSERT INTO recipes (id, title, description, instructions, servings,
                                      prep_minutes, cook_minutes, total_minutes,
-                                     source_url, source_type, notes, rating,
+                                     source_url, source_type, status, notes, rating,
                                      created_at, updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title, description=excluded.description,
                     instructions=excluded.instructions, servings=excluded.servings,
                     prep_minutes=excluded.prep_minutes, cook_minutes=excluded.cook_minutes,
                     total_minutes=excluded.total_minutes, source_url=excluded.source_url,
-                    source_type=excluded.source_type, notes=excluded.notes,
+                    source_type=excluded.source_type, status=excluded.status,
+                    notes=excluded.notes,
                     rating=COALESCE(excluded.rating, recipes.rating),
                     updated_at=excluded.updated_at
                 """,
                 (
                     rid, title.strip(), description, json.dumps(list(instructions)),
                     servings, prep_minutes, cook_minutes, total_minutes,
-                    source_url, source_type, notes, rating, created, _now(),
+                    source_url, source_type, status, notes, rating, created, _now(),
                 ),
             )
 
@@ -239,6 +300,92 @@ def set_markdown_path(recipe_id: str, path: str) -> None:
         conn.close()
 
 
+def journal(recipe_id: str | None, action: str, reason: str | None = None,
+            batch: str | None = None) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO decisions (recipe_id, batch, action, reason, created_at)
+                   VALUES (?,?,?,?,?)""",
+                (recipe_id, batch, action, reason, _now()),
+            )
+    finally:
+        conn.close()
+
+
+def propose_candidates(candidates: list[dict], context: str | None = None) -> dict:
+    """Persist proposed recipes immediately, before the user has chosen.
+
+    This is what makes the workflow crash-safe: the options exist in the lake
+    the moment they're generated, so an abandoned conversation still leaves a
+    trail instead of nothing.
+    """
+    batch = uuid.uuid4().hex[:12]
+    proposed = []
+    for candidate in candidates:
+        payload = {**candidate, "status": "candidate"}
+        payload.setdefault("source_type", "generated")
+        recipe_id = save_recipe(**payload)
+        journal(recipe_id, "proposed", context, batch)
+        proposed.append({"id": recipe_id, "title": candidate["title"]})
+    return {"batch": batch, "candidates": proposed}
+
+
+def promote_candidate(recipe_id: str, reason: str | None = None) -> dict:
+    """Accept one candidate; archive and journal the rest of its batch."""
+    conn = connect()
+    try:
+        with conn:
+            row = conn.execute(
+                """SELECT batch FROM decisions
+                   WHERE recipe_id = ? AND action = 'proposed'
+                   ORDER BY id DESC LIMIT 1""",
+                (recipe_id,),
+            ).fetchone()
+            batch = row["batch"] if row else None
+
+            conn.execute(
+                "UPDATE recipes SET status = 'saved', updated_at = ? WHERE id = ?",
+                (_now(), recipe_id),
+            )
+            conn.execute(
+                """INSERT INTO decisions (recipe_id, batch, action, reason, created_at)
+                   VALUES (?,?,?,?,?)""",
+                (recipe_id, batch, "accepted", reason, _now()),
+            )
+
+            chosen = conn.execute(
+                "SELECT title FROM recipes WHERE id = ?", (recipe_id,)
+            ).fetchone()
+            # The reason the user gave is why they *accepted*; recording it
+            # verbatim on the rejections would misread later.
+            passed_over = f"passed over in favor of {chosen['title']}" if chosen else None
+
+            rejected: list[str] = []
+            if batch:
+                siblings = conn.execute(
+                    """SELECT DISTINCT recipe_id FROM decisions
+                       WHERE batch = ? AND action = 'proposed' AND recipe_id != ?""",
+                    (batch, recipe_id),
+                ).fetchall()
+                for sibling in siblings:
+                    sid = sibling["recipe_id"]
+                    conn.execute(
+                        "UPDATE recipes SET status = 'archived' WHERE id = ? AND status = 'candidate'",
+                        (sid,),
+                    )
+                    conn.execute(
+                        """INSERT INTO decisions (recipe_id, batch, action, reason, created_at)
+                           VALUES (?,?,?,?,?)""",
+                        (sid, batch, "rejected", passed_over, _now()),
+                    )
+                    rejected.append(sid)
+        return {"accepted": recipe_id, "batch": batch, "rejected": rejected}
+    finally:
+        conn.close()
+
+
 def rate_recipe(recipe_id: str, rating: int, note: str | None = None) -> bool:
     if not 1 <= rating <= 5:
         raise ValueError("rating must be between 1 and 5")
@@ -249,6 +396,7 @@ def rate_recipe(recipe_id: str, rating: int, note: str | None = None) -> bool:
                 """UPDATE recipes
                    SET rating = ?,
                        times_cooked = times_cooked + 1,
+                       status = CASE WHEN status = 'candidate' THEN 'saved' ELSE status END,
                        notes = CASE
                            WHEN ? IS NULL THEN notes
                            WHEN notes IS NULL OR notes = '' THEN ?
@@ -258,6 +406,12 @@ def rate_recipe(recipe_id: str, rating: int, note: str | None = None) -> bool:
                    WHERE id = ?""",
                 (rating, note, note, note, _now(), recipe_id),
             )
+            if cursor.rowcount:
+                conn.execute(
+                    """INSERT INTO decisions (recipe_id, action, reason, created_at)
+                       VALUES (?,?,?,?)""",
+                    (recipe_id, "cooked", note, _now()),
+                )
         return cursor.rowcount > 0
     finally:
         conn.close()
@@ -272,6 +426,125 @@ def link_recipes(from_id: str, to_id: str, relation: str) -> None:
                    (from_recipe_id, to_recipe_id, relation) VALUES (?,?,?)""",
                 (from_id, to_id, relation.upper()),
             )
+    finally:
+        conn.close()
+
+
+# --- inventory --------------------------------------------------------------
+
+
+def stock_pantry(items: Iterable[str], staple: bool = False) -> list[dict]:
+    """Record that these ingredients are on hand.
+
+    Lines go through the same parser recipes use, so 'a bag of chickpeas' and
+    '2 cans chickpeas, drained' both land on the shared 'chickpeas' node.
+    """
+    stocked: list[dict] = []
+    conn = connect()
+    try:
+        with conn:
+            for line in items:
+                if not line or not line.strip():
+                    continue
+                parsed = parse_ingredient(line)
+                name = parsed["name"] or parsed["raw_text"]
+                ingredient_id = _upsert_lookup(conn, "ingredients", name)
+                if staple:
+                    conn.execute(
+                        "UPDATE ingredients SET is_staple = 1 WHERE id = ?",
+                        (ingredient_id,),
+                    )
+                conn.execute(
+                    """INSERT INTO inventory (ingredient_id, quantity, unit, note, updated_at)
+                       VALUES (?,?,?,?,?)
+                       ON CONFLICT(ingredient_id) DO UPDATE SET
+                           quantity=excluded.quantity, unit=excluded.unit,
+                           note=excluded.note, updated_at=excluded.updated_at""",
+                    (ingredient_id, parsed["quantity"], parsed["unit"],
+                     parsed["raw_text"], _now()),
+                )
+                stocked.append({"name": name, "quantity": parsed["quantity"],
+                                "unit": parsed["unit"]})
+        return stocked
+    finally:
+        conn.close()
+
+
+def list_inventory() -> list[dict]:
+    conn = connect()
+    try:
+        rows = conn.execute(
+            """SELECT i.name, i.is_staple, inv.quantity, inv.unit, inv.note, inv.updated_at
+               FROM inventory inv JOIN ingredients i ON i.id = inv.ingredient_id
+               ORDER BY i.name"""
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def use_up(names: Iterable[str]) -> list[str]:
+    """Remove ingredients from inventory, matching on the canonical name."""
+    removed: list[str] = []
+    conn = connect()
+    try:
+        with conn:
+            for raw in names:
+                if not raw or not raw.strip():
+                    continue
+                name = parse_ingredient(raw)["name"] or raw.strip().lower()
+                cursor = conn.execute(
+                    """DELETE FROM inventory WHERE ingredient_id IN
+                       (SELECT id FROM ingredients WHERE name = ?)""",
+                    (name,),
+                )
+                if cursor.rowcount:
+                    removed.append(name)
+        return removed
+    finally:
+        conn.close()
+
+
+def find_recipes_i_can_make(missing_at_most: int = 0, limit: int = 20) -> list[dict]:
+    """Recipes rankable by how little you'd have to buy.
+
+    Staples never count as missing — nobody wants 'you're missing: salt'.
+    """
+    staple_clause, staple_params = _staple_sql("i")
+    conn = connect()
+    try:
+        rows = conn.execute(
+            f"""SELECT r.id, r.title, r.total_minutes, r.servings, r.rating,
+                       SUM(CASE WHEN inv.ingredient_id IS NULL AND NOT {staple_clause}
+                                THEN 1 ELSE 0 END) AS missing_count
+                FROM recipes r
+                JOIN recipe_ingredients ri ON ri.recipe_id = r.id
+                JOIN ingredients i ON i.id = ri.ingredient_id
+                LEFT JOIN inventory inv ON inv.ingredient_id = i.id
+                WHERE r.status = 'saved'
+                GROUP BY r.id
+                HAVING missing_count <= ?
+                ORDER BY missing_count ASC, COALESCE(r.rating, 0) DESC, r.updated_at DESC
+                LIMIT ?""",
+            (*staple_params, max(0, missing_at_most), max(1, min(limit, 100))),
+        ).fetchall()
+
+        results = []
+        for row in rows:
+            recipe = dict(row)
+            missing = conn.execute(
+                f"""SELECT i.name FROM recipe_ingredients ri
+                    JOIN ingredients i ON i.id = ri.ingredient_id
+                    LEFT JOIN inventory inv ON inv.ingredient_id = i.id
+                    WHERE ri.recipe_id = ? AND inv.ingredient_id IS NULL
+                          AND NOT {staple_clause}
+                    ORDER BY i.name""",
+                (recipe["id"], *staple_params),
+            ).fetchall()
+            recipe["missing"] = [r["name"] for r in missing]
+            recipe["tags"] = _tags_for(conn, recipe["id"])
+            results.append(recipe)
+        return results
     finally:
         conn.close()
 
@@ -292,11 +565,15 @@ def search_recipes(
     max_total_minutes: int | None = None,
     min_rating: int | None = None,
     limit: int = 20,
+    include_candidates: bool = False,
 ) -> list[dict]:
     conn = connect()
     try:
         clauses: list[str] = []
         params: list[Any] = []
+
+        if not include_candidates:
+            clauses.append("r.status = 'saved'")
 
         if query and query.strip():
             match = _fts_query(query)
@@ -333,7 +610,7 @@ def search_recipes(
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = conn.execute(
             f"""SELECT r.id, r.title, r.description, r.total_minutes, r.servings,
-                       r.rating, r.times_cooked, r.source_url, r.updated_at
+                       r.rating, r.times_cooked, r.source_url, r.status, r.updated_at
                 FROM recipes r
                 {where}
                 ORDER BY COALESCE(r.rating, 0) DESC, r.updated_at DESC
@@ -393,6 +670,20 @@ def get_recipe(recipe_id: str) -> dict | None:
         conn.close()
 
 
+def decision_history(limit: int = 50) -> list[dict]:
+    conn = connect()
+    try:
+        rows = conn.execute(
+            """SELECT d.action, d.reason, d.batch, d.created_at, d.recipe_id, r.title
+               FROM decisions d LEFT JOIN recipes r ON r.id = d.recipe_id
+               ORDER BY d.id DESC LIMIT ?""",
+            (max(1, min(limit, 200)),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
 def pantry_stats() -> dict:
     conn = connect()
     try:
@@ -402,13 +693,18 @@ def pantry_stats() -> dict:
         top = conn.execute(
             """SELECT i.name, COUNT(*) AS uses
                FROM recipe_ingredients ri JOIN ingredients i ON i.id = ri.ingredient_id
+               JOIN recipes r ON r.id = ri.recipe_id AND r.status = 'saved'
                GROUP BY i.name ORDER BY uses DESC, i.name LIMIT 10"""
         ).fetchall()
         return {
-            "recipes": count("SELECT COUNT(*) FROM recipes"),
+            "recipes": count("SELECT COUNT(*) FROM recipes WHERE status = 'saved'"),
+            "candidates": count("SELECT COUNT(*) FROM recipes WHERE status = 'candidate'"),
             "distinct_ingredients": count("SELECT COUNT(*) FROM ingredients"),
+            "in_stock": count("SELECT COUNT(*) FROM inventory"),
             "tags": count("SELECT COUNT(*) FROM tags"),
-            "rated_recipes": count("SELECT COUNT(*) FROM recipes WHERE rating IS NOT NULL"),
+            "rated_recipes": count(
+                "SELECT COUNT(*) FROM recipes WHERE rating IS NOT NULL AND status = 'saved'"
+            ),
             "top_ingredients": [dict(r) for r in top],
         }
     finally:
