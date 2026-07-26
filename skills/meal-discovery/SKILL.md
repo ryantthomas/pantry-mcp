@@ -23,6 +23,10 @@ Backed by the `pantry` MCP server.
               ▼
    full ingredients + steps  ──[SAVE: promote_candidate]
               │
+              ├── cooking for N?  ──> scale_recipe (a view, never saved back)
+              ├── changed an ingredient? ──> save_variant (a new recipe)
+              └── planning a week? ──> shopping_list
+              │
               ▼
    they cook it  ─────────────[SAVE: rate_recipe]
 ```
@@ -105,6 +109,27 @@ Put substitutions, warnings and "this needs more salt than you think" into
 
 If it's a spin on something already saved, call `link_recipes` with
 `VARIANT_OF`. Those edges are what turn a pile of recipes into a graph.
+
+## Cooking for a different number of people
+
+If the headcount doesn't match the recipe, call `scale_recipe` rather than
+doing the arithmetic yourself — it keeps the fractions readable and knows that
+"salt to taste" and the cook time don't multiply.
+
+Scaled output is a **view**. Never save it back; the stored recipe stays at its
+original serving count on purpose, so scaling can be redone or undone freely.
+
+When the user changes what actually goes *into* a dish — swapping cream for
+coconut milk, dropping the chilli — that's a different recipe. Call
+`save_variant`, which links it `VARIANT_OF` the original instead of overwriting
+the one they started from. Substitution and scaling are not the same operation.
+
+## Planning more than one meal
+
+For a week, or anything with more than one dish, call `shopping_list` with all
+the recipe ids at once. It merges amounts across recipes even when they were
+written in different units, subtracts what's already in the kitchen, and leaves
+off staples — all of which is tedious and error-prone to do by hand.
 
 ## Close the loop
 
