@@ -69,6 +69,14 @@ Your pantry lands in `~/.pantry` (override with `PANTRY_HOME`):
 | `search_recipes` | Search saved recipes by text, ingredient, tag, time or rating |
 | `get_recipe` | Full ingredients, steps, notes and links for one recipe |
 
+**Cooking for a different number of people**
+
+| Tool | What it's for |
+|---|---|
+| `scale_recipe` | Re-render a recipe for N people |
+| `shopping_list` | Merge what several recipes need, minus what's in the kitchen |
+| `save_variant` | Save a substitution as its own recipe, linked to the original |
+
 **The proposal loop**
 
 | Tool | What it's for |
@@ -94,6 +102,42 @@ Your pantry lands in `~/.pantry` (override with `PANTRY_HOME`):
 | `link_recipes` | Relate recipes: `VARIANT_OF`, `INSPIRED_BY`, `PAIRS_WITH` |
 | `decision_history` | What's been proposed, accepted, rejected and cooked |
 | `pantry_stats` | Counts, and your most-used ingredients |
+
+### The ingredient model
+
+Every ingredient line is parsed into fixed fields and stored alongside the
+original text, which is never discarded:
+
+| Field | Example | Why it exists |
+|---|---|---|
+| `name` | `all-purpose flour` | The shared graph node — one flour, many recipes |
+| `quantity` / `unit` | `2` / `cup` | As the recipe wrote it |
+| `base_quantity` / `dimension` | `473.18` / `volume` | ml for volume, g for mass — the comparable scale |
+| `prep` | `sifted` | How it's prepared, not what it is |
+| `note` | `plus more for dusting` | Asides that shouldn't reach the node |
+| `optional` | `false` | Keeps optional items off the shopping list |
+| `scalable` | `true` | `false` for "to taste", so doubling can't produce "2 salt to taste" |
+| `raw_text` | `2 cups all-purpose flour, sifted` | The source of truth |
+
+`base_quantity` is what makes the arithmetic possible: `2 tbsp` and `⅛ cup`
+become the same number, so amounts can be scaled, compared against the kitchen,
+and merged across recipes.
+
+Crossing between volume and mass is *ingredient-specific* — a cup of flour is
+120 g, a cup of honey is 340 g — so it only happens when the density is known.
+About forty common ingredients ship seeded; anything else stays uncompared
+rather than guessed.
+
+### Scaling is a projection, not an edit
+
+`scale_recipe` never writes. Stored quantities stay at whatever the source
+said, so scaling is idempotent, reversible, and can't corrupt an import.
+Amounts are re-rendered into kitchen fractions on the way out — `1½ cups`, not
+`1.4999999 cups` — and stay in the unit the recipe was written in unless the
+number stops being measurable.
+
+Changing an *ingredient* is a different operation: `save_variant` writes a new
+recipe linked `VARIANT_OF` rather than overwriting the one you started from.
 
 ### Importing works on most of the internet
 
@@ -159,11 +203,13 @@ gets a throwaway `PANTRY_HOME`, so running them never touches your real pantry.
 
 - [x] Kitchen inventory + "what can I make right now?"
 - [x] Decision journal (proposed / accepted / rejected / cooked)
+- [x] `shopping_list` — merge requirements across recipes, combining units
+- [x] Quantity-aware inventory ("do I have *enough* flour?")
+- [x] Scaling — re-render quantities for a different serving count
+- [ ] Singular/plural collapsing — `egg` and `eggs` are still separate nodes
+- [ ] Guided cook mode — `cook_step`, with ingredients attached to each step
 - [ ] `plan_meals` — build a week from saved recipes, respecting time budgets
-- [ ] `shopping_list` — merge the `missing` deltas across a week, combining units
-- [ ] Quantity-aware inventory ("do I have *enough* flour?")
 - [ ] Substitution graph — `(Ingredient)-[:SUBSTITUTES_FOR]->(Ingredient)`
-- [ ] Scaling — rewrite quantities for a different serving count
 - [ ] Neo4j / DuckDB export for the whole pantry
 
 ## Contributing

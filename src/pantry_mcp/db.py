@@ -22,8 +22,9 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
+from . import units
 from .config import db_path
-from .parsing import parse_ingredient, slugify
+from .parsing import parse_ingredient, parse_servings, slugify
 
 # Assumed to be on hand in any kitchen, so they never count as "missing".
 # Users can mark more via stock_pantry(..., staple=True).
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS recipes (
     description    TEXT,
     instructions   TEXT NOT NULL,          -- JSON array of steps
     servings       TEXT,
+    servings_count INTEGER,                 -- numeric base for scaling
     prep_minutes   INTEGER,
     cook_minutes   INTEGER,
     total_minutes  INTEGER,
@@ -54,9 +56,10 @@ CREATE TABLE IF NOT EXISTS recipes (
 );
 
 CREATE TABLE IF NOT EXISTS ingredients (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    is_staple  INTEGER NOT NULL DEFAULT 0
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    name           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    is_staple      INTEGER NOT NULL DEFAULT 0,
+    grams_per_cup  REAL                     -- density, for volume<->mass
 );
 
 CREATE TABLE IF NOT EXISTS recipe_ingredients (
@@ -65,6 +68,13 @@ CREATE TABLE IF NOT EXISTS recipe_ingredients (
     position       INTEGER NOT NULL,
     quantity       REAL,
     unit           TEXT,
+    base_quantity  REAL,                    -- ml for volume, g for mass
+    dimension      TEXT,                    -- volume | mass | count:<unit>
+    prep           TEXT,                    -- 'finely diced'
+    note           TEXT,                    -- 'plus more for garnish'
+    optional       INTEGER NOT NULL DEFAULT 0,
+    scalable       INTEGER NOT NULL DEFAULT 1,
+    ingredient_group TEXT,                  -- 'For the sauce'
     raw_text       TEXT NOT NULL,
     PRIMARY KEY (recipe_id, position)
 );
@@ -93,6 +103,8 @@ CREATE TABLE IF NOT EXISTS inventory (
     ingredient_id  INTEGER PRIMARY KEY REFERENCES ingredients(id),
     quantity       REAL,
     unit           TEXT,
+    base_quantity  REAL,
+    dimension      TEXT,
     note           TEXT,
     updated_at     TEXT NOT NULL
 );
@@ -128,10 +140,74 @@ def _migrate(conn: sqlite3.Connection) -> None:
     for table, column, ddl in (
         ("recipes", "status", "ALTER TABLE recipes ADD COLUMN status TEXT NOT NULL DEFAULT 'saved'"),
         ("ingredients", "is_staple", "ALTER TABLE ingredients ADD COLUMN is_staple INTEGER NOT NULL DEFAULT 0"),
+        # 0.3: structured quantities and scaling.
+        ("recipes", "servings_count", "ALTER TABLE recipes ADD COLUMN servings_count INTEGER"),
+        ("ingredients", "grams_per_cup", "ALTER TABLE ingredients ADD COLUMN grams_per_cup REAL"),
+        ("recipe_ingredients", "base_quantity", "ALTER TABLE recipe_ingredients ADD COLUMN base_quantity REAL"),
+        ("recipe_ingredients", "dimension", "ALTER TABLE recipe_ingredients ADD COLUMN dimension TEXT"),
+        ("recipe_ingredients", "prep", "ALTER TABLE recipe_ingredients ADD COLUMN prep TEXT"),
+        ("recipe_ingredients", "note", "ALTER TABLE recipe_ingredients ADD COLUMN note TEXT"),
+        ("recipe_ingredients", "optional", "ALTER TABLE recipe_ingredients ADD COLUMN optional INTEGER NOT NULL DEFAULT 0"),
+        ("recipe_ingredients", "scalable", "ALTER TABLE recipe_ingredients ADD COLUMN scalable INTEGER NOT NULL DEFAULT 1"),
+        ("recipe_ingredients", "ingredient_group", "ALTER TABLE recipe_ingredients ADD COLUMN ingredient_group TEXT"),
+        ("inventory", "base_quantity", "ALTER TABLE inventory ADD COLUMN base_quantity REAL"),
+        ("inventory", "dimension", "ALTER TABLE inventory ADD COLUMN dimension TEXT"),
     ):
         columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
         if columns and column not in columns:
             conn.execute(ddl)
+
+    _backfill(conn)
+
+
+SCHEMA_VERSION = 3
+
+
+def _backfill(conn: sqlite3.Connection) -> None:
+    """Populate columns added in 0.3 for rows written before they existed.
+
+    Adding the columns isn't enough: a recipe saved by 0.2 has no base
+    quantities, so scaling it would silently do nothing. Everything needed is
+    already in raw_text, so the fix is to run it back through the parser once.
+    Tracked with PRAGMA user_version so it happens exactly once per pantry.
+    """
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version >= SCHEMA_VERSION:
+        return
+
+    for row in conn.execute(
+        "SELECT recipe_id, position, raw_text FROM recipe_ingredients"
+    ).fetchall():
+        parsed = parse_ingredient(row["raw_text"])
+        conn.execute(
+            """UPDATE recipe_ingredients
+               SET base_quantity = ?, dimension = ?, prep = ?, note = ?,
+                   optional = ?, scalable = ?
+               WHERE recipe_id = ? AND position = ?""",
+            (parsed["base_quantity"], parsed["dimension"], parsed["prep"],
+             parsed["note"], int(parsed["optional"]), int(parsed["scalable"]),
+             row["recipe_id"], row["position"]),
+        )
+
+    for row in conn.execute("SELECT id, servings FROM recipes").fetchall():
+        conn.execute(
+            "UPDATE recipes SET servings_count = ? WHERE id = ?",
+            (parse_servings(row["servings"]), row["id"]),
+        )
+
+    # Inventory stashes the original line in `note`.
+    for row in conn.execute("SELECT ingredient_id, note FROM inventory").fetchall():
+        parsed = parse_ingredient(row["note"] or "")
+        conn.execute(
+            "UPDATE inventory SET base_quantity = ?, dimension = ? WHERE ingredient_id = ?",
+            (parsed["base_quantity"], parsed["dimension"], row["ingredient_id"]),
+        )
+
+    for row in conn.execute("SELECT id, name FROM ingredients").fetchall():
+        _seed_density(conn, row["id"], row["name"])
+
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    conn.commit()
 
 
 def connect() -> sqlite3.Connection:
@@ -174,6 +250,56 @@ def _upsert_lookup(conn: sqlite3.Connection, table: str, name: str, **extra: Any
     return int(cursor.lastrowid)
 
 
+def _seed_density(conn: sqlite3.Connection, ingredient_id: int, name: str) -> None:
+    """Fill in a known density the first time an ingredient shows up.
+
+    Stored on the row rather than looked up every time so a user-supplied
+    correction sticks — the seed table is a starting point, not the truth.
+    """
+    density = units.SEED_DENSITIES.get(name.lower())
+    if density is not None:
+        conn.execute(
+            "UPDATE ingredients SET grams_per_cup = ? WHERE id = ? "
+            "AND grams_per_cup IS NULL",
+            (density, ingredient_id),
+        )
+
+
+def _scale_ingredient(row: dict, factor: float) -> dict:
+    """Project one ingredient row at a new scale.
+
+    Never mutates the stored row — scaling is a view. Rows marked unscalable
+    ('salt to taste') pass through untouched, because multiplying a direction
+    produces nonsense.
+    """
+    scaled = dict(row)
+    apply = factor != 1.0 and row.get("scalable", 1)
+
+    quantity = row.get("quantity")
+    base = row.get("base_quantity")
+    if apply:
+        scaled["quantity"] = quantity * factor if quantity is not None else None
+        scaled["base_quantity"] = base * factor if base is not None else None
+
+    scaled["amount"] = units.render_amount(
+        scaled.get("base_quantity"), scaled.get("dimension"), row.get("unit")
+    )
+    return scaled
+
+
+def _display_line(row: dict) -> str:
+    """Render an ingredient the way a recipe would print it."""
+    parts = [row.get("amount"), row.get("name")]
+    line = " ".join(part for part in parts if part) or row.get("raw_text", "")
+    if row.get("prep"):
+        line = f"{line}, {row['prep']}"
+    if row.get("note"):
+        line = f"{line} ({row['note']})"
+    if row.get("optional") and "optional" not in line.lower():
+        line = f"{line} (optional)"
+    return line
+
+
 # --- writes -----------------------------------------------------------------
 
 
@@ -188,6 +314,7 @@ def save_recipe(
     cook_minutes: int | None = None,
     total_minutes: int | None = None,
     tags: Iterable[str] | None = None,
+    ingredient_groups: Iterable[str | None] | None = None,
     source_url: str | None = None,
     source_type: str = "manual",
     status: str = "saved",
@@ -220,13 +347,15 @@ def save_recipe(
             conn.execute(
                 """
                 INSERT INTO recipes (id, title, description, instructions, servings,
+                                     servings_count,
                                      prep_minutes, cook_minutes, total_minutes,
                                      source_url, source_type, status, notes, rating,
                                      created_at, updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title, description=excluded.description,
                     instructions=excluded.instructions, servings=excluded.servings,
+                    servings_count=excluded.servings_count,
                     prep_minutes=excluded.prep_minutes, cook_minutes=excluded.cook_minutes,
                     total_minutes=excluded.total_minutes, source_url=excluded.source_url,
                     source_type=excluded.source_type, status=excluded.status,
@@ -236,23 +365,32 @@ def save_recipe(
                 """,
                 (
                     rid, title.strip(), description, json.dumps(list(instructions)),
-                    servings, prep_minutes, cook_minutes, total_minutes,
+                    servings, parse_servings(servings),
+                    prep_minutes, cook_minutes, total_minutes,
                     source_url, source_type, status, notes, rating, created, _now(),
                 ),
             )
 
             conn.execute("DELETE FROM recipe_ingredients WHERE recipe_id = ?", (rid,))
+            groups = list(ingredient_groups or [])
             for position, line in enumerate(ingredients):
                 parsed = parse_ingredient(line)
                 # An unparseable line still deserves a node; fall back to raw text.
                 name = parsed["name"] or parsed["raw_text"]
                 ingredient_id = _upsert_lookup(conn, "ingredients", name)
+                _seed_density(conn, ingredient_id, name)
                 conn.execute(
                     """INSERT INTO recipe_ingredients
-                       (recipe_id, ingredient_id, position, quantity, unit, raw_text)
-                       VALUES (?,?,?,?,?,?)""",
+                       (recipe_id, ingredient_id, position, quantity, unit,
+                        base_quantity, dimension, prep, note, optional, scalable,
+                        ingredient_group, raw_text)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (rid, ingredient_id, position, parsed["quantity"],
-                     parsed["unit"], parsed["raw_text"]),
+                     parsed["unit"], parsed["base_quantity"], parsed["dimension"],
+                     parsed["prep"], parsed["note"], int(parsed["optional"]),
+                     int(parsed["scalable"]),
+                     groups[position] if position < len(groups) else None,
+                     parsed["raw_text"]),
                 )
 
             conn.execute("DELETE FROM recipe_tags WHERE recipe_id = ?", (rid,))
@@ -454,13 +592,18 @@ def stock_pantry(items: Iterable[str], staple: bool = False) -> list[dict]:
                         "UPDATE ingredients SET is_staple = 1 WHERE id = ?",
                         (ingredient_id,),
                     )
+                _seed_density(conn, ingredient_id, name)
                 conn.execute(
-                    """INSERT INTO inventory (ingredient_id, quantity, unit, note, updated_at)
-                       VALUES (?,?,?,?,?)
+                    """INSERT INTO inventory (ingredient_id, quantity, unit,
+                                              base_quantity, dimension, note, updated_at)
+                       VALUES (?,?,?,?,?,?,?)
                        ON CONFLICT(ingredient_id) DO UPDATE SET
                            quantity=excluded.quantity, unit=excluded.unit,
+                           base_quantity=excluded.base_quantity,
+                           dimension=excluded.dimension,
                            note=excluded.note, updated_at=excluded.updated_at""",
                     (ingredient_id, parsed["quantity"], parsed["unit"],
+                     parsed["base_quantity"], parsed["dimension"],
                      parsed["raw_text"], _now()),
                 )
                 stocked.append({"name": name, "quantity": parsed["quantity"],
@@ -474,7 +617,8 @@ def list_inventory() -> list[dict]:
     conn = connect()
     try:
         rows = conn.execute(
-            """SELECT i.name, i.is_staple, inv.quantity, inv.unit, inv.note, inv.updated_at
+            """SELECT i.name, i.is_staple, inv.quantity, inv.unit,
+                      inv.base_quantity, inv.dimension, inv.note, inv.updated_at
                FROM inventory inv JOIN ingredients i ON i.id = inv.ingredient_id
                ORDER BY i.name"""
         ).fetchall()
@@ -505,17 +649,45 @@ def use_up(names: Iterable[str]) -> list[str]:
         conn.close()
 
 
+def _grams_sql(alias: str) -> str:
+    """SQL expression putting an amount into grams, or NULL if it can't go there."""
+    return f"""CASE
+        WHEN {alias}.dimension = 'mass' THEN {alias}.base_quantity
+        WHEN {alias}.dimension = 'volume' AND i.grams_per_cup IS NOT NULL
+             THEN {alias}.base_quantity / 236.5882 * i.grams_per_cup
+    END"""
+
+
+# An ingredient falls short when it isn't stocked at all, or when both sides can
+# be compared and the kitchen has less than the recipe wants. Comparison happens
+# on the same scale where possible, otherwise via grams when the density is
+# known. When neither works — 2 cans against 1 kg — presence has to be enough,
+# because inventing a shortage is worse than missing one.
+_SHORT_SQL = f"""(
+    inv.ingredient_id IS NULL
+    OR (ri.dimension IS NOT NULL AND ri.dimension = inv.dimension
+        AND ri.base_quantity IS NOT NULL AND inv.base_quantity IS NOT NULL
+        AND inv.base_quantity < ri.base_quantity)
+    OR (ri.dimension IS NOT NULL AND inv.dimension IS NOT NULL
+        AND ri.dimension <> inv.dimension
+        AND ({_grams_sql('inv')}) IS NOT NULL AND ({_grams_sql('ri')}) IS NOT NULL
+        AND ({_grams_sql('inv')}) < ({_grams_sql('ri')}))
+)"""
+
+
 def find_recipes_i_can_make(missing_at_most: int = 0, limit: int = 20) -> list[dict]:
     """Recipes rankable by how little you'd have to buy.
 
     Staples never count as missing — nobody wants 'you're missing: salt'.
+    Where both the recipe and the kitchen give comparable amounts, "have some"
+    isn't enough: half a cup of flour doesn't satisfy a recipe wanting two.
     """
     staple_clause, staple_params = _staple_sql("i")
     conn = connect()
     try:
         rows = conn.execute(
             f"""SELECT r.id, r.title, r.total_minutes, r.servings, r.rating,
-                       SUM(CASE WHEN inv.ingredient_id IS NULL AND NOT {staple_clause}
+                       SUM(CASE WHEN {_SHORT_SQL} AND NOT {staple_clause}
                                 THEN 1 ELSE 0 END) AS missing_count
                 FROM recipes r
                 JOIN recipe_ingredients ri ON ri.recipe_id = r.id
@@ -533,20 +705,160 @@ def find_recipes_i_can_make(missing_at_most: int = 0, limit: int = 20) -> list[d
         for row in rows:
             recipe = dict(row)
             missing = conn.execute(
-                f"""SELECT i.name FROM recipe_ingredients ri
+                f"""SELECT i.name, ri.unit, ri.dimension,
+                           ri.base_quantity AS needed,
+                           inv.base_quantity AS have
+                    FROM recipe_ingredients ri
                     JOIN ingredients i ON i.id = ri.ingredient_id
                     LEFT JOIN inventory inv ON inv.ingredient_id = i.id
-                    WHERE ri.recipe_id = ? AND inv.ingredient_id IS NULL
+                    WHERE ri.recipe_id = ? AND {_SHORT_SQL}
                           AND NOT {staple_clause}
                     ORDER BY i.name""",
                 (recipe["id"], *staple_params),
             ).fetchall()
             recipe["missing"] = [r["name"] for r in missing]
+            # How much to buy, but only where the numbers actually support it.
+            recipe["shortages"] = {
+                r["name"]: amount
+                for r in missing
+                if r["have"] is not None and r["needed"] is not None
+                and (amount := units.render_amount(
+                    r["needed"] - r["have"], r["dimension"], r["unit"]
+                ))
+            }
             recipe["tags"] = _tags_for(conn, recipe["id"])
             results.append(recipe)
         return results
     finally:
         conn.close()
+
+
+def shopping_list(recipe_ids: Iterable[str], servings: int | None = None) -> list[dict]:
+    """Everything you'd need to buy to cook all of these, merged and de-duped.
+
+    This is what base units are for: two recipes wanting '1 cup flour' and
+    '250 g flour' become one line, and what's already in the kitchen is
+    subtracted from it. Amounts that can't be compared are still listed —
+    just without a number, which is honest rather than invented.
+    """
+    conn = connect()
+    try:
+        staples = {
+            row["name"].lower()
+            for row in conn.execute(
+                "SELECT name FROM ingredients WHERE is_staple = 1"
+            )
+        } | {name.lower() for name in DEFAULT_STAPLES}
+
+        stock = {
+            row["name"].lower(): dict(row)
+            for row in conn.execute(
+                """SELECT i.name, i.grams_per_cup, inv.base_quantity, inv.dimension
+                   FROM inventory inv JOIN ingredients i ON i.id = inv.ingredient_id"""
+            )
+        }
+        densities = {
+            row["name"].lower(): row["grams_per_cup"]
+            for row in conn.execute(
+                "SELECT name, grams_per_cup FROM ingredients "
+                "WHERE grams_per_cup IS NOT NULL"
+            )
+        }
+    finally:
+        conn.close()
+
+    needed: dict[tuple[str, str | None], dict] = {}
+    for recipe_id in recipe_ids:
+        recipe = get_recipe(recipe_id, servings)
+        if recipe is None:
+            continue
+        for item in recipe["ingredients"]:
+            name = item["name"]
+            if name.lower() in staples or item.get("optional"):
+                continue
+            key = (name, item.get("dimension"))
+            entry = needed.setdefault(
+                key,
+                {"name": name, "dimension": item.get("dimension"),
+                 "unit": item.get("unit"), "base_quantity": None, "for": []},
+            )
+            entry["for"].append(recipe["title"])
+            if item.get("base_quantity") is not None:
+                entry["base_quantity"] = (entry["base_quantity"] or 0) + item["base_quantity"]
+
+    results = []
+    for entry in needed.values():
+        key = entry["name"].lower()
+        have = stock.get(key)
+        density = densities.get(key)
+        dimension, outstanding = entry["dimension"], entry["base_quantity"]
+        comparable = False
+
+        if have is not None and outstanding is not None:
+            if have["dimension"] == dimension and have["base_quantity"] is not None:
+                comparable, outstanding = True, outstanding - have["base_quantity"]
+            else:
+                # Different scales — bridge through grams if we know the density,
+                # so 500 g of butter answers a recipe wanting 4 tbsp.
+                need_g = units.grams_from_base(outstanding, dimension, density)
+                have_g = units.grams_from_base(
+                    have["base_quantity"], have["dimension"], density
+                )
+                if need_g is not None and have_g is not None:
+                    comparable, dimension = True, "mass"
+                    outstanding = need_g - have_g
+        elif have is not None:
+            continue  # in the kitchen, and no numbers to argue with
+
+        if comparable and outstanding <= 0:
+            continue  # already covered
+
+        results.append({
+            "name": entry["name"],
+            "amount": units.render_amount(outstanding, dimension, entry["unit"]),
+            "for": sorted(set(entry["for"])),
+            "partially_stocked": bool(comparable),
+        })
+    return sorted(results, key=lambda r: r["name"])
+
+
+def save_variant(
+    recipe_id: str,
+    *,
+    ingredients: Iterable[str] | None = None,
+    instructions: Iterable[str] | None = None,
+    title: str | None = None,
+    note: str | None = None,
+) -> dict:
+    """Save a modified version as its own recipe, linked back to the original.
+
+    A substitution isn't a scale factor and isn't an edit — swapping cream for
+    coconut milk makes a different dish, and overwriting the original would
+    lose the one you started from. The editing itself belongs to the caller,
+    which already has the full recipe; this just stores and links the result.
+    """
+    original = get_recipe(recipe_id)
+    if original is None:
+        raise ValueError(f"no recipe with id {recipe_id!r}")
+
+    new_id = save_recipe(
+        title=title or f"{original['title']} (variant)",
+        ingredients=list(ingredients) if ingredients is not None
+        else [i["raw_text"] for i in original["ingredients"]],
+        instructions=list(instructions) if instructions is not None
+        else original["instructions"],
+        description=original["description"],
+        servings=original["servings"],
+        prep_minutes=original["prep_minutes"],
+        cook_minutes=original["cook_minutes"],
+        tags=original["tags"],
+        source_url=original["source_url"],
+        source_type="manual",
+        notes=note,
+    )
+    link_recipes(new_id, recipe_id, "VARIANT_OF")
+    journal(new_id, "accepted", note or f"variant of {original['title']}")
+    return {"id": new_id, "variant_of": recipe_id}
 
 
 # --- reads ------------------------------------------------------------------
@@ -636,7 +948,13 @@ def _tags_for(conn: sqlite3.Connection, recipe_id: str) -> list[str]:
     return [row["name"] for row in rows]
 
 
-def get_recipe(recipe_id: str) -> dict | None:
+def get_recipe(recipe_id: str, servings: int | None = None) -> dict | None:
+    """Fetch a recipe, optionally projected to a different number of servings.
+
+    Scaling is a *view*: the stored quantities never change, so scaling is
+    idempotent and always reversible. `scaled_from`/`scaled_to` are on the
+    payload so a caller can't mistake a projection for the saved recipe.
+    """
     conn = connect()
     try:
         row = conn.execute("SELECT * FROM recipes WHERE id = ?", (recipe_id,)).fetchone()
@@ -646,16 +964,39 @@ def get_recipe(recipe_id: str) -> dict | None:
         recipe = dict(row)
         recipe["instructions"] = json.loads(recipe["instructions"])
         recipe["tags"] = _tags_for(conn, recipe_id)
-        recipe["ingredients"] = [
+
+        rows = [
             dict(r)
             for r in conn.execute(
-                """SELECT ri.raw_text, ri.quantity, ri.unit, i.name
+                """SELECT ri.raw_text, ri.quantity, ri.unit, ri.base_quantity,
+                          ri.dimension, ri.prep, ri.note, ri.optional, ri.scalable,
+                          ri.ingredient_group, i.name
                    FROM recipe_ingredients ri
                    JOIN ingredients i ON i.id = ri.ingredient_id
                    WHERE ri.recipe_id = ? ORDER BY ri.position""",
                 (recipe_id,),
             ).fetchall()
         ]
+
+        source = recipe.get("servings_count")
+        factor = 1.0
+        if servings and source:
+            factor = servings / source
+            recipe["scaled_from"] = source
+            recipe["scaled_to"] = servings
+            # Times are not linear in batch size, so they are deliberately
+            # left alone rather than quietly multiplied.
+            recipe["scaling_note"] = (
+                "Ingredient amounts are scaled; prep and cook times are not."
+            )
+        elif servings:
+            recipe["scaling_note"] = (
+                "Could not scale: this recipe has no numeric serving count."
+            )
+
+        recipe["ingredients"] = [_scale_ingredient(r, factor) for r in rows]
+        for ingredient in recipe["ingredients"]:
+            ingredient["display"] = _display_line(ingredient)
         recipe["links"] = [
             dict(r)
             for r in conn.execute(

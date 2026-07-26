@@ -12,6 +12,8 @@ import html
 import re
 import unicodedata
 
+from . import units
+
 # --- units ------------------------------------------------------------------
 
 _UNIT_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -68,7 +70,7 @@ _PREP_WORDS = {
 # "half a bag of chickpeas" has to reach the same node as "2 cans chickpeas".
 _VAGUE_QUANTIFIERS = {
     "a", "an", "the", "some", "several", "few", "couple", "half", "quarter",
-    "leftover", "leftovers", "bag", "box", "bunch", "jar", "bottle", "can",
+    "dozen", "leftover", "leftovers", "bag", "box", "bunch", "jar", "bottle", "can",
     "cans", "package", "pack", "container", "tub", "carton", "block", "head",
     "handful", "pinch", "piece", "sprig", "stalk", "clove", "slice",
 }
@@ -96,6 +98,18 @@ _ISO_DURATION_RE = re.compile(
 )
 
 _TAG_RE = re.compile(r"<[^>]+>")
+
+# Serving directions that trail an ingredient rather than identifying it.
+_DIRECTION_RE = re.compile(
+    r"\s*\b(?:to taste|as needed|as desired|for serving|for garnish|"
+    r"plus more.*|or more.*|if needed)$"
+)
+
+# Amounts that mean "use your judgement" and must not be multiplied.
+_UNSCALABLE_RE = re.compile(r"\b(?:to taste|as needed|as desired)\b")
+
+# "Serves 4-6" -> 4. Ranges take the low end, matching _QTY_RE's convention.
+_SERVINGS_RE = re.compile(r"\d+")
 
 
 def strip_html(text: str) -> str:
@@ -150,23 +164,42 @@ def parse_quantity(text: str) -> float | None:
         return None
 
 
-def canonical_ingredient_name(text: str) -> str:
-    """Reduce an ingredient phrase to the thing you'd actually buy.
+def describe_ingredient(text: str) -> dict:
+    """Split an ingredient phrase into identity and everything around it.
 
-    'all-purpose flour, sifted (plus more for dusting)' -> 'all-purpose flour'
+    The identity is the thing you'd actually buy — the shared graph node. What
+    gets stripped to reach it is not noise, though: 'finely diced' has to
+    survive into the rendered recipe, and 'to taste' is the difference between
+    doubling a recipe correctly and asking for two salts to taste.
+
+    'all-purpose flour, sifted (plus more for dusting)'
+        -> name='all-purpose flour', prep='sifted', note='plus more for dusting'
     """
+    lowered = text.lower()
+    optional = bool(re.search(r"\boptional\b", lowered))
+    # An amount given "to taste" is a direction, not a quantity, so multiplying
+    # it is meaningless.
+    scalable = not _UNSCALABLE_RE.search(lowered)
+
+    notes = [
+        normalize_whitespace(match).strip(" .;:")
+        for match in re.findall(r"\(([^)]*)\)", text)
+    ]
+    notes = [note for note in notes if note and note.lower() != "optional"]
+
     name = re.sub(r"\([^)]*\)", " ", text)          # drop parentheticals
-    name = name.split(",", 1)[0]                     # drop the prep clause
+    name, _, after_comma = name.partition(",")       # split off the prep clause
+    preps = [normalize_whitespace(after_comma).strip(" .;:").lower()]
+
     name = normalize_whitespace(name).strip(" .-–—;:").lower()
     name = re.sub(r"^(?:of|or)\s+", "", name)
+
     # Trailing serving directions aren't part of the ingredient's identity:
     # 'salt to taste' has to land on the same node as 'salt'.
-    name = re.sub(
-        r"\s*\b(?:to taste|as needed|as desired|for serving|for garnish|"
-        r"plus more.*|or more.*|if needed)$",
-        "",
-        name,
-    ).strip()
+    direction = _DIRECTION_RE.search(name)
+    if direction:
+        notes.insert(0, direction.group(0).strip())
+        name = name[: direction.start()].strip()
 
     # "half a bag of chickpeas" -> "chickpeas", but leave "leg of lamb" alone:
     # only unwrap when everything before "of" is a container or vague amount.
@@ -176,11 +209,28 @@ def canonical_ingredient_name(text: str) -> str:
             name = tail.strip()
 
     words = name.split()
+    descriptors: list[str] = []
     while words and (words[0] in _PREP_WORDS or words[0] in _VAGUE_QUANTIFIERS):
-        words.pop(0)
+        word = words.pop(0)
+        if word in _PREP_WORDS:  # "a"/"the" describe nothing worth keeping
+            descriptors.append(word)
+    trailing: list[str] = []
     while words and words[-1] in _PREP_WORDS:
-        words.pop()
-    return " ".join(words) or name
+        trailing.insert(0, words.pop())
+
+    return {
+        "name": " ".join(words) or name,
+        "prep": ", ".join(p for p in [" ".join(descriptors + trailing), *preps] if p)
+        or None,
+        "note": "; ".join(notes) or None,
+        "optional": optional,
+        "scalable": scalable,
+    }
+
+
+def canonical_ingredient_name(text: str) -> str:
+    """Reduce an ingredient phrase to the thing you'd actually buy."""
+    return describe_ingredient(text)["name"]
 
 
 def parse_ingredient(line: str) -> dict:
@@ -206,13 +256,24 @@ def parse_ingredient(line: str) -> dict:
             unit = _UNIT_LOOKUP[candidate.lower()]
             working = working[unit_match.end():]
 
-    name = canonical_ingredient_name(working)
+    described = describe_ingredient(working)
+    base_quantity, dimension = units.to_base(quantity, unit)
     return {
         "raw_text": raw,
         "quantity": quantity,
         "unit": unit,
-        "name": name,
+        "base_quantity": base_quantity,
+        "dimension": dimension,
+        **described,
     }
+
+
+def parse_servings(text: str | None) -> int | None:
+    """'Serves 4-6' -> 4. The numeric base scaling multiplies against."""
+    if not text:
+        return None
+    match = _SERVINGS_RE.search(text)
+    return int(match.group(0)) or None if match else None
 
 
 def parse_iso_duration_minutes(value: str | None) -> int | None:
