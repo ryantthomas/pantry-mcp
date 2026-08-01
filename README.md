@@ -111,6 +111,7 @@ original text, which is never discarded:
 | Field | Example | Why it exists |
 |---|---|---|
 | `name` | `all-purpose flour` | The shared graph node — one flour, many recipes |
+| `match_key` | `egg` (for `eggs`) | Identity, so singular and plural are one node |
 | `quantity` / `unit` | `2` / `cup` | As the recipe wrote it |
 | `base_quantity` / `dimension` | `473.18` / `volume` | ml for volume, g for mass — the comparable scale |
 | `prep` | `sifted` | How it's prepared, not what it is |
@@ -122,6 +123,12 @@ original text, which is never discarded:
 `base_quantity` is what makes the arithmetic possible: `2 tbsp` and `⅛ cup`
 become the same number, so amounts can be scaled, compared against the kitchen,
 and merged across recipes.
+
+Identity and display are separate on purpose. `match_key` holds the
+singularized name and is what lookups join on, so stocking `eggs` satisfies a
+recipe asking for `1 egg`. `name` keeps whatever the first recipe called it, so
+the pantry still reads like the recipes that filled it — you see `chickpeas`,
+not `chickpea`.
 
 Crossing between volume and mass is *ingredient-specific* — a cup of flour is
 120 g, a cup of honey is 340 g — so it only happens when the density is known.
@@ -206,7 +213,7 @@ gets a throwaway `PANTRY_HOME`, so running them never touches your real pantry.
 - [x] `shopping_list` — merge requirements across recipes, combining units
 - [x] Quantity-aware inventory ("do I have *enough* flour?")
 - [x] Scaling — re-render quantities for a different serving count
-- [ ] Singular/plural collapsing — `egg` and `eggs` are still separate nodes
+- [x] Singular/plural collapsing — `egg` and `eggs` are one node
 - [ ] Guided cook mode — `cook_step`, with ingredients attached to each step
 - [ ] `plan_meals` — build a week from saved recipes, respecting time budgets
 - [ ] Substitution graph — `(Ingredient)-[:SUBSTITUTES_FOR]->(Ingredient)`

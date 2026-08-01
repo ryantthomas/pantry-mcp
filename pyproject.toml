@@ -1,6 +1,6 @@
 [project]
 name = "pantry-mcp"
-version = "0.3.0"
+version = "0.3.1"
 description = "An MCP server that finds recipes, tracks your kitchen inventory, and saves the ones you like into a local, greppable, graph-shaped cooking data lake."
 readme = "README.md"
 requires-python = ">=3.10"
