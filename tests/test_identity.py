@@ -80,6 +80,20 @@ class TestNodeIdentity:
         items = db.shopping_list([a, b])
         assert [(i["name"], i["amount"]) for i in items] == [("eggs", "4")]
 
+    def test_shopping_list_agrees_with_the_count(self):
+        # The node is named 'egg' here, since that recipe was saved first.
+        a = db.save_recipe(title="A", servings="2",
+                           ingredients=["1 egg"], instructions=["Cook."])
+        b = db.save_recipe(title="B", servings="2",
+                           ingredients=["3 eggs"], instructions=["Cook."])
+        # Not "4 egg".
+        assert db.shopping_list([a, b])[0]["name"] == "eggs"
+
+    def test_shopping_list_singular_at_one(self):
+        a = db.save_recipe(title="A", servings="2",
+                           ingredients=["2 eggs"], instructions=["Cook."])
+        assert db.shopping_list([a], servings=1)[0]["name"] == "egg"
+
     def test_densities_survive_singularization(self):
         # 'chickpeas' is a seeded density; the key is normalized, not lost.
         db.save_recipe(title="A", servings="2",

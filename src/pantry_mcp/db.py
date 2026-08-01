@@ -956,7 +956,12 @@ def shopping_list(recipe_ids: Iterable[str], servings: int | None = None) -> lis
             continue  # already covered
 
         results.append({
-            "name": entry["name"],
+            # Agree with the count here too, or a list built from a node named
+            # 'egg' asks you to buy "4 egg".
+            "name": _agree_with_count(
+                entry["name"],
+                {"dimension": dimension, "base_quantity": outstanding},
+            ),
             "amount": units.render_amount(outstanding, dimension, entry["unit"]),
             "for": sorted(set(entry["for"])),
             "partially_stocked": bool(comparable),
