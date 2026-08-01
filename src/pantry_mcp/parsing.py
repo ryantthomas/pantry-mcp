@@ -111,6 +111,12 @@ _UNSCALABLE_RE = re.compile(r"\b(?:to taste|as needed|as desired)\b")
 # "Serves 4-6" -> 4. Ranges take the low end, matching _QTY_RE's convention.
 _SERVINGS_RE = re.compile(r"\d+")
 
+# Singular words that end in 's'. Stripping it would invent 'molasse'.
+_INVARIANT = frozenset({
+    "molasses", "hummus", "couscous", "asparagus", "watercress", "cress",
+    "bass", "swiss", "greens", "grits", "oats",
+})
+
 
 def strip_html(text: str) -> str:
     """Recipe sites embed markup even inside their JSON-LD. Take it out."""
@@ -266,6 +272,38 @@ def parse_ingredient(line: str) -> dict:
         "dimension": dimension,
         **described,
     }
+
+
+def singularize(name: str) -> str:
+    """Reduce an ingredient name to the form used for node identity.
+
+    'eggs' and 'egg' have to be the same thing, or stocking one won't satisfy a
+    recipe wanting the other and a shopping list will list both. Only the last
+    word moves — 'green beans' is a kind of bean, not a kind of green.
+
+    This is identity, not display: the pantry keeps showing whatever the recipe
+    called it. Deliberately conservative, because turning 'molasses' into
+    'molasse' is worse than leaving two nodes unmerged.
+    """
+    words = name.strip().lower().split()
+    if not words:
+        return name.strip().lower()
+    words[-1] = _singularize_word(words[-1])
+    return " ".join(words)
+
+
+def _singularize_word(word: str) -> str:
+    if word in _INVARIANT or len(word) <= 3:
+        return word
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"          # berries -> berry
+    if word.endswith("ves"):
+        return word[:-3] + "f"          # leaves -> leaf, halves -> half
+    if word.endswith(("oes", "ches", "shes", "xes", "zes", "sses")):
+        return word[:-2]                # tomatoes -> tomato, dishes -> dish
+    if word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]                # eggs -> egg
+    return word
 
 
 def parse_servings(text: str | None) -> int | None:

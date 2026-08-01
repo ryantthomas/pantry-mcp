@@ -24,7 +24,8 @@ from typing import Any, Iterable
 
 from . import units
 from .config import db_path
-from .parsing import parse_ingredient, parse_servings, slugify
+from .parsing import parse_ingredient, parse_servings, singularize, slugify
+from .units import pluralize
 
 # Assumed to be on hand in any kitchen, so they never count as "missing".
 # Users can mark more via stock_pantry(..., staple=True).
@@ -32,6 +33,14 @@ DEFAULT_STAPLES = (
     "salt", "kosher salt", "sea salt", "pepper", "black pepper", "water",
     "oil", "olive oil", "neutral oil", "vegetable oil", "cooking oil",
 )
+_STAPLE_KEYS = tuple(singularize(name) for name in DEFAULT_STAPLES)
+
+# The seed table stays readable with natural keys; identity needs the
+# singularized ones. units.py can't do this itself without importing parsing,
+# which already imports units.
+_DENSITIES = {
+    singularize(name): grams for name, grams in units.SEED_DENSITIES.items()
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS recipes (
@@ -55,9 +64,14 @@ CREATE TABLE IF NOT EXISTS recipes (
     updated_at     TEXT NOT NULL
 );
 
+-- `name` is what to show — whatever the first recipe called it. `match_key` is
+-- what to join on, so 'egg' and 'eggs' are one node. The unique index on
+-- match_key is created in _migrate, not here: connect() runs this script before
+-- the merge, and an existing pantry still has duplicates at that point.
 CREATE TABLE IF NOT EXISTS ingredients (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     name           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    match_key      TEXT,
     is_staple      INTEGER NOT NULL DEFAULT 0,
     grams_per_cup  REAL                     -- density, for volume<->mass
 );
@@ -152,15 +166,23 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("recipe_ingredients", "ingredient_group", "ALTER TABLE recipe_ingredients ADD COLUMN ingredient_group TEXT"),
         ("inventory", "base_quantity", "ALTER TABLE inventory ADD COLUMN base_quantity REAL"),
         ("inventory", "dimension", "ALTER TABLE inventory ADD COLUMN dimension TEXT"),
+        # 0.3.1: one node per ingredient regardless of singular/plural.
+        ("ingredients", "match_key", "ALTER TABLE ingredients ADD COLUMN match_key TEXT"),
     ):
         columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
         if columns and column not in columns:
             conn.execute(ddl)
 
     _backfill(conn)
+    # Only safe once _merge_ingredient_nodes has run: an upgrading pantry has
+    # duplicate keys until then.
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_ingredients_key "
+        "ON ingredients(match_key)"
+    )
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def _backfill(conn: sqlite3.Connection) -> None:
@@ -203,11 +225,90 @@ def _backfill(conn: sqlite3.Connection) -> None:
             (parsed["base_quantity"], parsed["dimension"], row["ingredient_id"]),
         )
 
-    for row in conn.execute("SELECT id, name FROM ingredients").fetchall():
-        _seed_density(conn, row["id"], row["name"])
+    _merge_ingredient_nodes(conn)
+
+    for row in conn.execute("SELECT id, match_key FROM ingredients").fetchall():
+        _seed_density(conn, row["id"], row["match_key"])
 
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
+
+
+def _merge_ingredient_nodes(conn: sqlite3.Connection) -> None:
+    """Collapse ingredients that differ only by singular/plural into one node.
+
+    Pantries written before 0.3.1 have 'egg' and 'eggs' as separate rows, which
+    means stocking one doesn't satisfy a recipe wanting the other. Everything
+    pointing at the losing rows is repointed before they're deleted.
+    """
+    groups: dict[str, list[sqlite3.Row]] = {}
+    for row in conn.execute(
+        "SELECT id, name, is_staple, grams_per_cup FROM ingredients ORDER BY id"
+    ).fetchall():
+        groups.setdefault(singularize(row["name"]), []).append(row)
+
+    for key, rows in groups.items():
+        # Keep the spelling that's actually used most; ties go to whichever
+        # arrived first.
+        def usage(row: sqlite3.Row) -> tuple[int, int]:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM recipe_ingredients WHERE ingredient_id = ?",
+                (row["id"],),
+            ).fetchone()[0]
+            return (-int(count), int(row["id"]))
+
+        survivor, *losers = sorted(rows, key=usage)
+        conn.execute(
+            """UPDATE ingredients SET match_key = ?,
+                   is_staple = ?, grams_per_cup = COALESCE(grams_per_cup, ?)
+               WHERE id = ?""",
+            (key,
+             int(any(r["is_staple"] for r in rows)),
+             next((r["grams_per_cup"] for r in rows
+                   if r["grams_per_cup"] is not None), None),
+             survivor["id"]),
+        )
+
+        for loser in losers:
+            # recipe_ingredients is keyed (recipe_id, position), so repointing
+            # can't collide.
+            conn.execute(
+                "UPDATE recipe_ingredients SET ingredient_id = ? WHERE ingredient_id = ?",
+                (survivor["id"], loser["id"]),
+            )
+            _merge_inventory(conn, survivor["id"], loser["id"])
+            conn.execute("DELETE FROM ingredients WHERE id = ?", (loser["id"],))
+
+
+def _merge_inventory(conn: sqlite3.Connection, keep_id: int, drop_id: int) -> None:
+    """Move a stock entry onto the surviving ingredient.
+
+    Unlike recipe_ingredients, `inventory` is keyed *on* ingredient_id, so if
+    both spellings were stocked the repoint would violate the primary key. Only
+    one can survive, and the more recently updated entry is the truer picture of
+    what's actually in the kitchen.
+    """
+    def stock(ingredient_id: int) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT updated_at FROM inventory WHERE ingredient_id = ?",
+            (ingredient_id,),
+        ).fetchone()
+
+    losing_stock = stock(drop_id)
+    if losing_stock is None:
+        return
+
+    keeping_stock = stock(keep_id)
+    if keeping_stock is not None:
+        if keeping_stock["updated_at"] >= losing_stock["updated_at"]:
+            conn.execute("DELETE FROM inventory WHERE ingredient_id = ?", (drop_id,))
+            return
+        conn.execute("DELETE FROM inventory WHERE ingredient_id = ?", (keep_id,))
+
+    conn.execute(
+        "UPDATE inventory SET ingredient_id = ? WHERE ingredient_id = ?",
+        (keep_id, drop_id),
+    )
 
 
 def connect() -> sqlite3.Connection:
@@ -229,10 +330,10 @@ def _new_id(title: str) -> str:
 
 def _staple_sql(alias: str = "i") -> tuple[str, list[str]]:
     """SQL fragment matching ingredients that don't count as missing."""
-    placeholders = ", ".join("?" * len(DEFAULT_STAPLES))
+    placeholders = ", ".join("?" * len(_STAPLE_KEYS))
     return (
-        f"({alias}.is_staple = 1 OR {alias}.name IN ({placeholders}))",
-        list(DEFAULT_STAPLES),
+        f"({alias}.is_staple = 1 OR {alias}.match_key IN ({placeholders}))",
+        list(_STAPLE_KEYS),
     )
 
 
@@ -250,13 +351,33 @@ def _upsert_lookup(conn: sqlite3.Connection, table: str, name: str, **extra: Any
     return int(cursor.lastrowid)
 
 
+def _upsert_ingredient(conn: sqlite3.Connection, name: str) -> int:
+    """Find or create the ingredient node for a name.
+
+    Matching is on the singularized key, so 'egg' and 'eggs' resolve to the
+    same row. The first spelling to arrive keeps the display name — the pantry
+    should read the way the recipes that filled it read.
+    """
+    name = name.strip()
+    key = singularize(name)
+    row = conn.execute(
+        "SELECT id FROM ingredients WHERE match_key = ?", (key,)
+    ).fetchone()
+    if row:
+        return int(row["id"])
+    cursor = conn.execute(
+        "INSERT INTO ingredients (name, match_key) VALUES (?,?)", (name, key)
+    )
+    return int(cursor.lastrowid)
+
+
 def _seed_density(conn: sqlite3.Connection, ingredient_id: int, name: str) -> None:
     """Fill in a known density the first time an ingredient shows up.
 
     Stored on the row rather than looked up every time so a user-supplied
     correction sticks — the seed table is a starting point, not the truth.
     """
-    density = units.SEED_DENSITIES.get(name.lower())
+    density = _DENSITIES.get(singularize(name or ""))
     if density is not None:
         conn.execute(
             "UPDATE ingredients SET grams_per_cup = ? WHERE id = ? "
@@ -287,9 +408,30 @@ def _scale_ingredient(row: dict, factor: float) -> dict:
     return scaled
 
 
+def _agree_with_count(name: str, row: dict) -> str:
+    """Make the ingredient agree with a bare count: '2 yellow onions'.
+
+    Only for counts with no unit — anything with one already reads correctly
+    ('2 cans chickpeas'). The display name is whatever the first recipe wrote,
+    which may be either form, so both directions are needed.
+    """
+    if row.get("dimension") != "count:each" or row.get("base_quantity") is None:
+        return name
+    words = name.split()
+    if not words:
+        return name
+    last = words[-1]
+    singular = singularize(last)
+    # Only pluralize a word that is already singular, or 'eggs' becomes 'eggses'.
+    words[-1] = singular if row["base_quantity"] == 1 else (
+        pluralize(last) if singular == last else last
+    )
+    return " ".join(words)
+
+
 def _display_line(row: dict) -> str:
     """Render an ingredient the way a recipe would print it."""
-    parts = [row.get("amount"), row.get("name")]
+    parts = [row.get("amount"), _agree_with_count(row.get("name", ""), row)]
     line = " ".join(part for part in parts if part) or row.get("raw_text", "")
     if row.get("prep"):
         line = f"{line}, {row['prep']}"
@@ -377,7 +519,7 @@ def save_recipe(
                 parsed = parse_ingredient(line)
                 # An unparseable line still deserves a node; fall back to raw text.
                 name = parsed["name"] or parsed["raw_text"]
-                ingredient_id = _upsert_lookup(conn, "ingredients", name)
+                ingredient_id = _upsert_ingredient(conn, name)
                 _seed_density(conn, ingredient_id, name)
                 conn.execute(
                     """INSERT INTO recipe_ingredients
@@ -586,7 +728,7 @@ def stock_pantry(items: Iterable[str], staple: bool = False) -> list[dict]:
                     continue
                 parsed = parse_ingredient(line)
                 name = parsed["name"] or parsed["raw_text"]
-                ingredient_id = _upsert_lookup(conn, "ingredients", name)
+                ingredient_id = _upsert_ingredient(conn, name)
                 if staple:
                     conn.execute(
                         "UPDATE ingredients SET is_staple = 1 WHERE id = ?",
@@ -639,8 +781,8 @@ def use_up(names: Iterable[str]) -> list[str]:
                 name = parse_ingredient(raw)["name"] or raw.strip().lower()
                 cursor = conn.execute(
                     """DELETE FROM inventory WHERE ingredient_id IN
-                       (SELECT id FROM ingredients WHERE name = ?)""",
-                    (name,),
+                       (SELECT id FROM ingredients WHERE match_key = ?)""",
+                    (singularize(name),),
                 )
                 if cursor.rowcount:
                     removed.append(name)
@@ -897,11 +1039,14 @@ def search_recipes(
 
         if ingredient and ingredient.strip():
             clauses.append(
+                # Match on the identity key, so searching "egg" finds a recipe
+                # written with "eggs".
                 """r.id IN (SELECT ri.recipe_id FROM recipe_ingredients ri
                             JOIN ingredients i ON i.id = ri.ingredient_id
-                            WHERE i.name LIKE ?)"""
+                            WHERE i.match_key LIKE ? OR i.name LIKE ?)"""
             )
-            params.append(f"%{ingredient.strip().lower()}%")
+            match = f"%{ingredient.strip().lower()}%"
+            params.extend([f"%{singularize(ingredient)}%", match])
 
         if tag and tag.strip():
             clauses.append(

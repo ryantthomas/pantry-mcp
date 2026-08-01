@@ -199,6 +199,13 @@ def to_grams(
 # --- rendering --------------------------------------------------------------
 
 
+def pluralize(word: str) -> str:
+    """'onion' -> 'onions'. Assumes the word is already singular."""
+    if word.endswith(("s", "x", "z", "ch", "sh")):
+        return word + "es"
+    return word + "s"
+
+
 def _pluralize(unit: str, value: float, rendered: str) -> str:
     """Pluralize against what the reader sees, not the float behind it.
 
@@ -208,9 +215,7 @@ def _pluralize(unit: str, value: float, rendered: str) -> str:
     """
     if rendered == "1" or value < 1:
         return unit
-    if unit.endswith(("s", "x", "z", "ch", "sh")):
-        return unit + "es"
-    return unit + "s"
+    return pluralize(unit)
 
 
 def _snap(value: float) -> Fraction:
