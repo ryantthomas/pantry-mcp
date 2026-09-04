@@ -14,6 +14,9 @@ when to reach for each tool, not just what it does.
 
 from __future__ import annotations
 
+import os
+import secrets
+
 import httpx
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel
@@ -518,7 +521,47 @@ def _finalize(recipe_id: str) -> dict:
 
 
 def main() -> None:
-    mcp.run()
+    """Run over stdio for local clients, or over HTTP when hosted.
+
+    Cloud Run (and most PaaS targets) inject a PORT env var to say which port
+    the container must listen on. Its presence is what selects HTTP mode, so
+    no separate transport flag is needed: the same image runs stdio locally
+    and HTTP once deployed.
+    """
+    port = os.environ.get("PORT")
+    if port is None:
+        mcp.run()
+        return
+
+    import uvicorn
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+    from starlette.types import ASGIApp
+
+    token = os.environ.get("PANTRY_MCP_TOKEN")
+    if not token:
+        raise SystemExit(
+            "PANTRY_MCP_TOKEN must be set to run pantry-mcp over HTTP — this "
+            "server holds your recipes and kitchen inventory, so it refuses "
+            "to start unauthenticated once it's reachable over the network."
+        )
+
+    class BearerAuthMiddleware(BaseHTTPMiddleware):
+        def __init__(self, app: ASGIApp, expected_token: str) -> None:
+            super().__init__(app)
+            self._expected = expected_token
+
+        async def dispatch(self, request: Request, call_next):
+            header = request.headers.get("authorization", "")
+            scheme, _, presented = header.partition(" ")
+            if scheme.lower() != "bearer" or not secrets.compare_digest(presented, self._expected):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            return await call_next(request)
+
+    app = mcp.streamable_http_app()
+    app.add_middleware(BearerAuthMiddleware, expected_token=token)
+    uvicorn.run(app, host="0.0.0.0", port=int(port))
 
 
 if __name__ == "__main__":

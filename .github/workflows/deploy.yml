@@ -1,0 +1,46 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One-time setup required before this workflow can run — see the "Hosting on
+# Cloud Run" section of README.md. In short:
+#   1. A GCP project with Cloud Run, Cloud Build and Secret Manager enabled.
+#   2. A Workload Identity Federation pool/provider trusting this repo, and a
+#      service account it can impersonate with roles/run.admin,
+#      roles/cloudbuild.builds.editor, roles/iam.serviceAccountUser and
+#      roles/artifactregistry.writer.
+#   3. Repository variables: GCP_PROJECT_ID, GCP_REGION, GCP_WIF_PROVIDER,
+#      GCP_SERVICE_ACCOUNT, PANTRY_BUCKET.
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # required for Workload Identity Federation
+    steps:
+      - uses: actions/checkout@v5
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy to Cloud Run
+        run: |
+          gcloud run deploy pantry-mcp \
+            --source . \
+            --project "${{ vars.GCP_PROJECT_ID }}" \
+            --region "${{ vars.GCP_REGION }}" \
+            --execution-environment gen2 \
+            --allow-unauthenticated \
+            --min-instances 0 \
+            --max-instances 1 \
+            --add-volume name=pantry-data,type=cloud-storage,bucket="${{ vars.PANTRY_BUCKET }}" \
+            --add-volume-mount volume=pantry-data,mount-path=/pantry \
+            --set-secrets PANTRY_MCP_TOKEN=pantry-mcp-token:latest

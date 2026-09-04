@@ -59,6 +59,111 @@ Your pantry lands in `~/.pantry` (override with `PANTRY_HOME`):
     weeknight-chana-masala-a3f2b1.md readable copy of every saved recipe
 ```
 
+## Hosting on Cloud Run
+
+Running `pantry-mcp` as a local stdio process ties your pantry to whichever
+machine last ran it. To reach the same pantry from anywhere, host it instead:
+push to GitHub, GitHub Actions builds and deploys it to Cloud Run, and any MCP
+client connects to one URL.
+
+The server picks its transport automatically: stdio when no `PORT` env var is
+set (local use), streamable HTTP when one is (Cloud Run and most PaaS targets
+set it). HTTP mode refuses to start without `PANTRY_MCP_TOKEN` — this holds
+your recipes and kitchen inventory, so it never runs unauthenticated once it's
+reachable over the network. Every request needs `Authorization: Bearer
+<token>`; Cloud Run's own IAM layer stays open (`--allow-unauthenticated`)
+since the app itself is the gate.
+
+Cloud Run's filesystem is ephemeral, so `PANTRY_HOME` is mounted onto a Cloud
+Storage bucket instead of local disk. GCS is not a true POSIX filesystem —
+concurrent writers to the same SQLite file aren't safe — so the service is
+capped at one instance (`--max-instances 1`). Fine for one person's pantry;
+don't raise it without moving off SQLite first.
+
+**One-time GCP setup** (needs a GCP project with billing enabled):
+
+```bash
+PROJECT_ID=your-project-id
+REGION=us-central1
+REPO=ryantthomas/pantry-mcp        # this GitHub repo
+
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com \
+  artifactregistry.googleapis.com secretmanager.googleapis.com \
+  storage.googleapis.com --project "$PROJECT_ID"
+
+# Bucket the pantry data lives on.
+gcloud storage buckets create "gs://${PROJECT_ID}-pantry" \
+  --project "$PROJECT_ID" --location "$REGION"
+
+# The auth secret every request must present.
+python3 -c "import secrets; print(secrets.token_urlsafe(32))" | \
+  gcloud secrets create pantry-mcp-token --data-file=- --project "$PROJECT_ID"
+
+# Service account GitHub Actions deploys as, and the roles it needs.
+gcloud iam service-accounts create pantry-mcp-deployer --project "$PROJECT_ID"
+SA="pantry-mcp-deployer@${PROJECT_ID}.iam.gserviceaccount.com"
+for role in roles/run.admin roles/cloudbuild.builds.editor \
+            roles/iam.serviceAccountUser roles/artifactregistry.writer \
+            roles/secretmanager.secretAccessor; do
+  gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+    --member "serviceAccount:${SA}" --role "$role"
+done
+
+# Workload Identity Federation, so GitHub Actions authenticates without a
+# long-lived JSON key.
+gcloud iam workload-identity-pools create github --project "$PROJECT_ID" \
+  --location global
+gcloud iam workload-identity-pools providers create-oidc github \
+  --project "$PROJECT_ID" --location global \
+  --workload-identity-pool github \
+  --issuer-uri "https://token.actions.githubusercontent.com" \
+  --attribute-mapping "google.subject=assertion.sub,attribute.repository=assertion.repository" \
+  --attribute-condition "attribute.repository == '${REPO}'"
+gcloud iam service-accounts add-iam-policy-binding "$SA" --project "$PROJECT_ID" \
+  --role roles/iam.workloadIdentityUser \
+  --member "principalSet://iam.googleapis.com/projects/$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')/locations/global/workloadIdentityPools/github/attribute.repository/${REPO}"
+```
+
+Then, in the repo's **Settings → Secrets and variables → Actions → Variables**,
+set:
+
+| Variable | Value |
+|---|---|
+| `GCP_PROJECT_ID` | `$PROJECT_ID` |
+| `GCP_REGION` | `$REGION` |
+| `GCP_WIF_PROVIDER` | `projects/<project-number>/locations/global/workloadIdentityPools/github/providers/github` |
+| `GCP_SERVICE_ACCOUNT` | `pantry-mcp-deployer@<project-id>.iam.gserviceaccount.com` |
+| `PANTRY_BUCKET` | `<project-id>-pantry` |
+
+Push to `main` and `.github/workflows/deploy.yml` builds and deploys the
+service. `gcloud run services describe pantry-mcp --region "$REGION" --format
+'value(status.url)'` gets you the URL afterwards.
+
+**Connecting:**
+
+```bash
+claude mcp add --transport http pantry https://<your-service-url>/mcp \
+  --header "Authorization: Bearer <the token from pantry-mcp-token>"
+```
+
+Claude Desktop's `claude_desktop_config.json` equivalent:
+
+```json
+{
+  "mcpServers": {
+    "pantry": {
+      "transport": "http",
+      "url": "https://<your-service-url>/mcp",
+      "headers": { "Authorization": "Bearer <the token from pantry-mcp-token>" }
+    }
+  }
+}
+```
+
+Rotate the token any time with `gcloud secrets versions add pantry-mcp-token
+--data-file=-` followed by a new revision deploy — old tokens stop working
+immediately since the app reads the secret at container startup.
+
 ## Tools
 
 **Discovery**
